@@ -853,6 +853,56 @@
       word-break: break-all;
     }
 
+
+    .badge-verified {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 17px;
+      height: 17px;
+      border-radius: 50%;
+      font-size: 11px;
+      font-weight: 800;
+      vertical-align: middle;
+      margin-left: 5px;
+      flex-shrink: 0;
+    }
+    .badge-blue {
+      background: #1d9bf0;
+      color: #fff;
+      box-shadow: 0 0 8px rgba(29, 155, 240, 0.55);
+    }
+    .badge-gold {
+      background: linear-gradient(135deg, #facc15, #f59e0b);
+      color: #111622;
+      box-shadow: 0 0 8px rgba(245, 158, 11, 0.6);
+    }
+    .badge-admin {
+      background: linear-gradient(135deg, #ec4899, #8b5cf6);
+      color: #fff;
+      width: auto;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      letter-spacing: 0.02em;
+    }
+    .follow-btn {
+      height: 30px;
+      padding: 0 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border-glass);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-main);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .follow-btn.following {
+      background: rgba(34, 197, 94, 0.2);
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+    }
+
     .auth-tabs {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1243,10 +1293,76 @@
     let currentUserProfile = null;
     let posts = [];
     let globalMessages = [];
+    let usersMap = {};
+    let followsMap = {};
+    let adminsMap = {};
+    let founderUid = null;
     let currentTab = 'feed';
     let searchQuery = '';
     let mediaFilter = 'all';
     let activeChatId = null;
+
+
+    // =========================================================================
+    // АНТИ-ОБФУСКАЦИЯ ФИЛЬТР (x<у<й, п-ё-з-д-ы, з/а/д/р/о/т/а, гондoн и т.д.)
+    // =========================================================================
+    const LEET_MAP = {
+      '0': 'о', 'o': 'о', '3': 'з', '6': 'б', 'a': 'а', '@': 'а',
+      'e': 'е', 'ё': 'е', 'k': 'к', 'm': 'м', 'h': 'н', 'p': 'р',
+      'c': 'с', 't': 'т', 'x': 'х', 'y': 'у', 'u': 'у', 'i': 'и', '!': 'и'
+    };
+
+    function normalizeProfanityText(raw) {
+      let s = String(raw || '').toLowerCase();
+      s = s.replace(/\\/g, '');
+      s = s.split('').map(ch => LEET_MAP[ch] ?? ch).join('');
+      s = s.replace(/[^а-яёa-z]/g, '');
+      s = s.replace(/(.)\1{2,}/g, '$1$1');
+      return s;
+    }
+
+    const BAD_STEMS = [
+      'хуй', 'хуе', 'хуя', 'хуи', 'пизд', 'пезд', 'ебан', 'ебат', 'ебл', 'ебу',
+      'уеб', 'уебан', 'муд', 'гандон', 'гондон', 'задро', 'шлюх', 'бляд', 'бля',
+      'сук', 'суч', 'пидор', 'пидар', 'долбо', 'дебил', 'идиот', 'даун', 'мраз'
+    ];
+
+    function hasProfanity(raw) {
+      const norm = normalizeProfanityText(raw);
+      if (!norm) return false;
+      return BAD_STEMS.some(stem => norm.includes(stem));
+    }
+
+    function isAdminUser(uid) {
+      if (!uid) return false;
+      if (founderUid && uid === founderUid) return true;
+      return Boolean(adminsMap && adminsMap[uid]);
+    }
+
+    function getFollowerCount(uid) {
+      if (!uid || !followsMap) return 0;
+      let cnt = 0;
+      Object.values(followsMap).forEach(targets => {
+        if (targets && targets[uid]) cnt++;
+      });
+      return cnt;
+    }
+
+    function getUserBadgeHtml(uid) {
+      const u = usersMap[uid] || {};
+      const followers = getFollowerCount(uid);
+      const manualBadge = u.badge || ''; // 'blue' | 'gold' | ''
+      const parts = [];
+      if (isAdminUser(uid)) {
+        parts.push(`<span class="badge-verified badge-admin" title="Администратор">ADMIN</span>`);
+      }
+      if (manualBadge === 'gold' || followers >= 10000) {
+        parts.push(`<span class="badge-verified badge-gold" title="Золотая галочка (10 000+ подписчиков)">✓</span>`);
+      } else if (manualBadge === 'blue' || followers >= 1000) {
+        parts.push(`<span class="badge-verified badge-blue" title="Синяя галочка (1 000+ подписчиков)">✓</span>`);
+      }
+      return parts.join('');
+    }
 
     function showToast(msg) {
       const el = $('toast');
@@ -1293,15 +1409,23 @@
       if (user) {
         try {
           const snap = await get(ref(db, `users/${user.uid}`));
+          const fallbackName = user.displayName || (user.email ? user.email.split('@')[0] : 'Пользователь');
           currentUserProfile = snap.exists() ? snap.val() : {
-            name: user.displayName || user.email.split('@')[0],
-            email: user.email,
-            avatarUrl: ""
+            name: fallbackName,
+            avatarUrl: "",
+            badge: ""
           };
+          const metaSnap = await get(ref(db, 'meta/founderUid'));
+          if (!metaSnap.exists()) {
+            await set(ref(db, 'meta/founderUid'), user.uid);
+            await set(ref(db, `admins/${user.uid}`), true);
+            founderUid = user.uid;
+          }
         } catch (e) {
-          currentUserProfile = { name: user.displayName || user.email.split('@')[0], email: user.email, avatarUrl: "" };
+          const fallbackName = user.displayName || (user.email ? user.email.split('@')[0] : 'Пользователь');
+          currentUserProfile = { name: fallbackName, avatarUrl: "", badge: "" };
         }
-        $('topAuthBtn').textContent = currentUserProfile.name;
+        $('topAuthBtn').textContent = currentUserProfile.name || 'Профиль';
       } else {
         currentUserProfile = null;
         $('topAuthBtn').textContent = 'Войти';
@@ -1334,7 +1458,7 @@
         await set(userRef, {
           uid: user.uid,
           name: fallbackName,
-          email: user.email || "",
+          
           avatarUrl: user.photoURL || "",
           provider: user.providerData?.[0]?.providerId || "oauth",
           createdAt: Date.now()
@@ -1502,6 +1626,33 @@
       showToast("Настройте правила Firebase RTDB");
     });
 
+    onValue(ref(db, "users"), (snapshot) => {
+      usersMap = snapshot.val() || {};
+      if (currentUser && usersMap[currentUser.uid]) {
+        currentUserProfile = { ...currentUserProfile, ...usersMap[currentUser.uid] };
+      }
+      renderFeed();
+      renderProfile();
+    });
+
+    onValue(ref(db, "follows"), (snapshot) => {
+      followsMap = snapshot.val() || {};
+      renderFeed();
+      renderProfile();
+    });
+
+    onValue(ref(db, "admins"), (snapshot) => {
+      adminsMap = snapshot.val() || {};
+      renderFeed();
+      renderProfile();
+    });
+
+    onValue(ref(db, "meta/founderUid"), (snapshot) => {
+      founderUid = snapshot.val() || null;
+      renderFeed();
+      renderProfile();
+    });
+
     onValue(ref(db, "chats/global/messages"), (snapshot) => {
       const val = snapshot.val();
       globalMessages = val
@@ -1565,7 +1716,7 @@
             <div class="post-header">
               <div class="post-avatar">${avatarHtml}</div>
               <div class="post-meta">
-                <div class="post-author">${escapeHtml(p.author)}</div>
+                <div class="post-author">${escapeHtml(p.author)}${getUserBadgeHtml(p.uid)}</div>
                 <div class="post-sub">
                   <span>${escapeHtml(formatTime(p.createdAt))}</span>
                   ${p.location ? `<span class="post-loc">
@@ -1574,6 +1725,7 @@
                   </span>` : ''}
                 </div>
               </div>
+              ${currentUser && currentUser.uid !== p.uid ? `<button class="follow-btn${followsMap?.[currentUser.uid]?.[p.uid] ? ' following' : ''}" data-act="follow">${followsMap?.[currentUser.uid]?.[p.uid] ? 'Подписан' : 'Подписаться'}</button>` : ''}
               <button class="post-more" data-act="more" aria-label="Меню">•••</button>
             </div>
 
@@ -1620,6 +1772,15 @@
       const post = posts.find(p => p.id === postId);
       if (!post) return;
 
+      if (act === 'follow') {
+        if (!requireAuth('подписываться')) return;
+        if (!post.uid || post.uid === currentUser.uid) return;
+        const fRef = ref(db, `follows/${currentUser.uid}/${post.uid}`);
+        if (followsMap?.[currentUser.uid]?.[post.uid]) await remove(fRef);
+        else await set(fRef, true);
+        return;
+      }
+
       if (act === 'fire' || act === 'heart') {
         if (!requireAuth('ставить реакции')) return;
         const field = act === 'fire' ? 'fires' : 'hearts';
@@ -1638,6 +1799,11 @@
           <div class="sheet-head"><h3>Действия с постом</h3><button class="close-btn" id="sheetCloseBtn">×</button></div>
           <button class="list-action" id="actCopy">🔗 Скопировать текст</button>
           ${post.mediaUrl ? `<a class="list-action" href="${escapeHtml(post.mediaUrl)}" target="_blank" style="text-decoration:none;display:block">🖼 Открыть медиа в новой вкладке</a>` : ''}
+          ${currentUser && isAdminUser(currentUser.uid) && post.uid ? `
+            <button class="list-action" id="actTickBlue">🔵 Выдать синюю галочку автору</button>
+            <button class="list-action" id="actTickGold">🟡 Выдать золотую галочку автору</button>
+            <button class="list-action" id="actTickClear">✖ Снять галочку автора</button>
+          ` : ''}
           ${canDel ? `<button class="list-action danger" id="actDel">🗑 Удалить мой пост</button>` : ''}
         `);
         $('sheetCloseBtn').onclick = closeSheet;
@@ -1651,6 +1817,24 @@
             await remove(ref(db, `posts/${postId}`));
             closeSheet();
             showToast('Пост удалён');
+          };
+        }
+        if ($('actTickBlue')) {
+          $('actTickBlue').onclick = async () => {
+            await update(ref(db, `users/${post.uid}`), { badge: 'blue' });
+            closeSheet(); showToast('Синяя галочка выдана');
+          };
+        }
+        if ($('actTickGold')) {
+          $('actTickGold').onclick = async () => {
+            await update(ref(db, `users/${post.uid}`), { badge: 'gold' });
+            closeSheet(); showToast('Золотая галочка выдана');
+          };
+        }
+        if ($('actTickClear')) {
+          $('actTickClear').onclick = async () => {
+            await update(ref(db, `users/${post.uid}`), { badge: '' });
+            closeSheet(); showToast('Галочка снята');
           };
         }
       }
@@ -1702,6 +1886,7 @@
       const input = $('chatMsgInput');
       const text = input.value.trim();
       if (!text) return;
+      if (hasProfanity(text)) { showToast('Сообщение заблокировано фильтром'); return; }
       input.value = '';
       await push(ref(db, `chats/global/messages`), {
         uid: currentUser.uid,
@@ -1758,12 +1943,10 @@
             <div style="font-size:14px;color:var(--text-muted);margin-bottom:18px;">Зарегистрируйтесь или войдите, чтобы публиковать посты, фото и оставлять комментарии.</div>
             <button class="primary-btn" id="profLoginBtn" style="padding:0 28px;">Войти / Регистрация</button>
           </div>
-          <div class="chat-list">
-            <button class="list-action" id="btnCloudinaryInfo">☁️ Настройки Cloudinary (папка ${CLOUDINARY_FOLDER})</button>
-          </div>
+
         `;
         $('profLoginBtn').onclick = () => openAuthModal('register');
-        $('btnCloudinaryInfo').onclick = openCloudinaryModal;
+  
         return;
       }
 
@@ -1774,20 +1957,21 @@
         ? `<img src="${escapeHtml(currentUserProfile.avatarUrl)}" alt="" />`
         : escapeHtml(getInitials(displayName));
 
+      const followersCnt = getFollowerCount(currentUser.uid);
+      const isAdm = isAdminUser(currentUser.uid);
       container.innerHTML = `
         <div class="profile-card">
           <div class="post-avatar" style="width:80px;height:80px;margin:0 auto 12px;font-size:28px;">${avatarHtml}</div>
-          <div style="font-size:21px;font-weight:700;">${escapeHtml(displayName)}</div>
-          <div style="font-size:13px;color:var(--text-muted);margin-top:4px;">${escapeHtml(currentUser.email || '')}</div>
+          <div style="font-size:21px;font-weight:700;">${escapeHtml(displayName)}${getUserBadgeHtml(currentUser.uid)}</div>
           <div class="profile-stats">
             <div><strong>${myPosts.length}</strong><span>Моих постов</span></div>
-            <div><strong>${posts.length}</strong><span>Всего в ленте</span></div>
+            <div><strong>${followersCnt}</strong><span>Подписчиков</span></div>
             <div><strong>${myLikes}</strong><span>Реакций</span></div>
           </div>
         </div>
         <div class="chat-list">
-          <button class="list-action" id="btnEditProfile">✏️ Изменить имя и аватар (Cloudinary)</button>
-          <button class="list-action" id="btnCloudinaryInfo">☁️ Настройки Cloudinary (папка ${CLOUDINARY_FOLDER})</button>
+          <button class="list-action" id="btnEditProfile">✏️ Изменить имя и аватар</button>
+          ${isAdm ? `<button class="list-action" id="btnAdminPanel">🛡️ Админ-панель (роли и галочки)</button>` : ''}
           <button class="list-action danger" id="btnLogout">🚪 Выйти из аккаунта</button>
         </div>
       `;
@@ -1836,6 +2020,7 @@
       };
 
       $('btnCloudinaryInfo').onclick = openCloudinaryModal;
+      if ($('btnAdminPanel')) $('btnAdminPanel').onclick = openAdminPanel;
       $('btnLogout').onclick = async () => {
         await signOut(auth);
         showToast('Вы вышли из аккаунта');
@@ -1852,6 +2037,58 @@
 
     function closeSheet() {
       $('modalOverlay').classList.remove('open');
+    }
+
+
+    function openAdminPanel() {
+      if (!currentUser || !isAdminUser(currentUser.uid)) return;
+      const allUsers = Object.entries(usersMap || {});
+      openSheet(`
+        <div class="sheet-head"><h3>Админ-панель</h3><button class="close-btn" id="sheetCloseBtn">×</button></div>
+        <div style="font-size:12.5px;color:var(--text-muted);">Выдать права администратора по нику:</div>
+        <div style="display:flex;gap:8px;">
+          <input class="field" id="adminNickInput" placeholder="Никнейм пользователя" style="height:40px;" />
+          <button class="primary-btn" id="grantAdminBtn" style="padding:0 16px;height:40px;">Выдать</button>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-muted);margin-top:6px;">Пользователи и галочки (1000 — синяя, 10000 — золотая):</div>
+        <div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow-y:auto;">
+          ${allUsers.map(([uid, u]) => `
+            <div class="comment-item" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <div>
+                <strong>${escapeHtml(u.name || uid)}${getUserBadgeHtml(uid)}</strong>
+                <span style="font-size:11.5px;color:var(--text-muted);">Подписчиков: ${getFollowerCount(uid)}</span>
+              </div>
+              <div style="display:flex;gap:4px;">
+                <button class="chip" data-adm-uid="${escapeHtml(uid)}" data-badge="blue">🔵</button>
+                <button class="chip" data-adm-uid="${escapeHtml(uid)}" data-badge="gold">🟡</button>
+                <button class="chip" data-adm-uid="${escapeHtml(uid)}" data-badge="">✖</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `);
+      $('sheetCloseBtn').onclick = closeSheet;
+      $('grantAdminBtn').onclick = async () => {
+        const nick = $('adminNickInput').value.trim().toLowerCase();
+        if (!nick) return;
+        const found = Object.entries(usersMap || {}).find(([, u]) => String(u.name || '').toLowerCase() === nick);
+        if (!found) {
+          showToast('Пользователь с таким ником не найден');
+          return;
+        }
+        await set(ref(db, `admins/${found[0]}`), true);
+        showToast(`Админка выдана: ${found[1].name}`);
+        openAdminPanel();
+      };
+      document.querySelectorAll('[data-adm-uid]').forEach(btn => {
+        btn.onclick = async () => {
+          const uid = btn.dataset.admUid;
+          const badge = btn.dataset.badge;
+          await update(ref(db, `users/${uid}`), { badge });
+          showToast('Галочка обновлена');
+          openAdminPanel();
+        };
+      });
     }
 
     function openCloudinaryModal() {
@@ -1893,6 +2130,7 @@
         if (!requireAuth('комментировать')) return;
         const val = $('newCommentInput').value.trim();
         if (!val) return;
+        if (hasProfanity(val)) { showToast('Комментарий заблокирован фильтром'); return; }
         await push(ref(db, `posts/${post.id}/comments`), {
           uid: currentUser.uid,
           author: currentUserProfile?.name || currentUser.displayName || 'Пользователь',
@@ -1939,6 +2177,7 @@
       $('publishPostBtn').onclick = async () => {
         const text = $('newPostText').value.trim();
         const loc = $('newPostLoc').value.trim();
+        if (hasProfanity(text) || hasProfanity(loc)) { showToast('Обнаружен запрещённый текст'); return; }
         if (!text && !selectedFile) {
           showToast('Напишите текст или прикрепите файл');
           return;
